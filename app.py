@@ -1,205 +1,218 @@
-import streamlit as st
-import requests, json, time
+import json
 from datetime import datetime, timezone
+import requests
+import streamlit as st
 
-st.set_page_config(page_title="AI 自养计划 · 模拟盘", page_icon="🤖", layout="wide")
-st.title("🤖 AI 自养计划")
-st.caption("iPhone 网页版 · Polymarket 公开数据观察 + 虚拟交易 | 不连接钱包、不发送真实订单")
+st.set_page_config(page_title="AI 自养计划 · v2.0", page_icon="🤖", layout="wide")
+st.title("🤖 AI 自养计划 · v2.0")
+st.caption("自动规则策略 + Polymarket 公开数据 + 虚拟交易｜不连接钱包、不发送真实订单")
 
 GAMMA = "https://gamma-api.polymarket.com"
-CLOB = "https://clob.polymarket.com"
+START_CASH = 50.0
+TICKET = 1.0
+SCAN_SECONDS = 60
+MAX_POSITIONS = 5
+TAKE_PROFIT = 0.20
+STOP_LOSS = 0.10
+MAX_HOURS = 72
 
-if "bankroll" not in st.session_state:
-    st.session_state.bankroll = 50.0
-if "positions" not in st.session_state:
-    st.session_state.positions = []
-if "snapshots" not in st.session_state:
-    st.session_state.snapshots = {}
-if "scan_time" not in st.session_state:
-    st.session_state.scan_time = None
-if "markets" not in st.session_state:
-    st.session_state.markets = []
+def now():
+    return datetime.now(timezone.utc)
 
-def arr(v):
-    if isinstance(v, list): return v
-    if isinstance(v, str):
-        try: return json.loads(v)
+def stamp():
+    return now().isoformat()
+
+def number(x, default=0.0):
+    try: return float(x)
+    except (TypeError, ValueError): return default
+
+def array(x):
+    if isinstance(x, list): return x
+    if isinstance(x, str):
+        try:
+            y=json.loads(x)
+            return y if isinstance(y,list) else []
         except Exception: return []
     return []
 
-def num(v, default=0.0):
-    try: return float(v)
-    except Exception: return default
+def mid(m):
+    return str(m.get("id") or m.get("conditionId") or "")
 
-def scan_markets(limit):
-    r = requests.get(
-        GAMMA + "/markets",
-        params={"active":"true", "closed":"false", "limit":limit,
-                "order":"volume24hr", "ascending":"false"},
-        timeout=25,
-        headers={"User-Agent":"AI-Survival-PaperBot/0.1"}
-    )
+def title(m):
+    return m.get("question") or m.get("title") or "未命名市场"
+
+def yes_price(m):
+    p=array(m.get("outcomePrices"))
+    if not p: return None
+    v=number(p[0], -1)
+    return v if 0 < v < 1 else None
+
+def fetch(limit):
+    r=requests.get(GAMMA+"/markets",
+        params={"active":"true","closed":"false","limit":limit,
+                "order":"volume24hr","ascending":"false"},
+        timeout=25,headers={"User-Agent":"AI-Survival-PaperBot/2.0"})
     r.raise_for_status()
-    data = r.json()
-    return data if isinstance(data, list) else data.get("markets", [])
+    d=r.json()
+    return d if isinstance(d,list) else d.get("markets",[])
 
-def top_of_book(token):
-    try:
-        r = requests.get(CLOB + "/book", params={"token_id":token}, timeout=12)
-        if r.status_code != 200: return None, None
-        d = r.json()
-        bids = d.get("bids", [])
-        asks = d.get("asks", [])
-        bid = max([num(x.get("price")) for x in bids], default=None)
-        ask = min([num(x.get("price")) for x in asks], default=None)
-        return bid, ask
-    except Exception:
-        return None, None
+for k,v in {
+    "cash":START_CASH,"positions":[],"markets":[],"history":{},
+    "last_scan":None,"auto":False,"scan_count":0,"logs":[],"error":None
+}.items():
+    if k not in st.session_state: st.session_state[k]=v
 
-def market_price(m):
-    prices = arr(m.get("outcomePrices"))
-    return num(prices[0], None) if prices else None
+def opened():
+    return [p for p in st.session_state.positions if p["status"]=="OPEN"]
 
-def open_cost():
-    return sum(p["cost"] for p in st.session_state.positions if p["status"] == "OPEN")
+def value(p):
+    return p["shares"]*p["mark"]
 
-def portfolio_value():
-    value = st.session_state.bankroll - open_cost()
-    for p in st.session_state.positions:
-        if p["status"] == "OPEN":
-            value += p["shares"] * p["last_mark"]
-    return value
+def equity():
+    return st.session_state.cash+sum(value(p) for p in opened())
+
+def close(p, reason):
+    proceeds=value(p)
+    st.session_state.cash += proceeds
+    p["status"]="CLOSED"
+    p["closed"]=stamp()
+    p["reason"]=reason
+    p["pnl"]=proceeds-p["cost"]
+    st.session_state.logs.append({"时间":stamp(),"操作":"自动模拟平仓","市场":p["question"],
+        "方向":p["side"],"金额":round(proceeds,4),"盈亏":round(p["pnl"],4),"原因":reason})
+
+def scan(limit, threshold, min_volume, min_liquidity):
+    markets=fetch(limit)
+    old=st.session_state.history.copy()
+    new={}
+    rows=[]
+    for m in markets:
+        ident=mid(m); yp=yes_price(m)
+        if not ident or yp is None: continue
+        vol=number(m.get("volume24hr") or m.get("volume24h"))
+        liq=number(m.get("liquidity"))
+        prior=old.get(ident)
+        change=yp-prior if prior is not None else None
+        new[ident]=yp
+        rows.append((m,yp,change,vol,liq))
+    st.session_state.history=new
+    st.session_state.markets=markets
+    st.session_state.last_scan=stamp()
+    st.session_state.scan_count += 1
+    byid={mid(m):yp for m,yp,_,_,_ in rows}
+    for p in opened():
+        if p["market_id"] in byid:
+            yp=byid[p["market_id"]]
+            p["mark"]=yp if p["side"]=="YES" else 1-yp
+            move=p["mark"]/p["entry"]-1
+            age=(now()-datetime.fromisoformat(p["opened"])).total_seconds()/3600
+            if move >= TAKE_PROFIT: close(p,"止盈 +20%")
+            elif move <= -STOP_LOSS: close(p,"止损 -10%")
+            elif age >= MAX_HOURS: close(p,"最长持有 72 小时")
+    count=0
+    if st.session_state.auto:
+        held={p["market_id"] for p in opened()}
+        for m,yp,change,vol,liq in rows:
+            if len(opened())>=MAX_POSITIONS or st.session_state.cash<TICKET: break
+            ident=mid(m)
+            if ident in held or change is None or vol<min_volume or liq<min_liquidity: continue
+            if change >= threshold and 0.10 <= yp <= 0.90:
+                side,entry="YES",yp
+            elif change <= -threshold and 0.10 <= 1-yp <= 0.90:
+                side,entry="NO",1-yp
+            else: continue
+            cost=min(TICKET,st.session_state.cash)
+            p={"market_id":ident,"question":title(m),"side":side,"entry":entry,
+               "mark":entry,"shares":cost/entry,"cost":cost,"status":"OPEN",
+               "opened":stamp(),"signal":change}
+            st.session_state.cash-=cost
+            st.session_state.positions.append(p)
+            st.session_state.logs.append({"时间":stamp(),"操作":"自动模拟买入","市场":title(m),
+                "方向":side,"金额":round(cost,2),"盈亏":0.0,"原因":f"价格变化 {change:+.2%}"})
+            held.add(ident); count+=1
+    return count
 
 with st.sidebar:
-    st.header("控制面板")
-    limit = st.select_slider("扫描市场数量", options=[20, 50, 100, 200], value=50)
-    st.caption("公开市场数据，无需 API Key。每次点击才刷新，不会在后台持续运行。")
-    if st.button("🔄 扫描 / 刷新市场", use_container_width=True):
+    st.header("策略设置")
+    limit=st.select_slider("每轮扫描市场数",options=[20,50,100,200],value=50)
+    threshold=st.slider("触发价格变化阈值",0.01,0.10,0.03,0.01,format="%.0%%")
+    min_volume=st.number_input("最低 24h 成交量 ($)",min_value=0.0,value=1000.0,step=500.0)
+    min_liquidity=st.number_input("最低流动性 ($)",min_value=0.0,value=1000.0,step=500.0)
+    st.caption("YES 价格两次扫描间上涨达到阈值→模拟买 YES；下跌达到阈值→模拟买 NO。首次扫描只建立基准。")
+    st.metric("虚拟现金",f"${st.session_state.cash:.2f}")
+    st.metric("持仓市值",f"${sum(value(p) for p in opened()):.2f}")
+    st.metric("账户净值",f"${equity():.2f}")
+    if st.button("重置模拟账户",use_container_width=True):
+        for k in ["cash","positions","markets","history","last_scan","auto","scan_count","logs","error"]:
+            st.session_state.pop(k,None)
+        st.rerun()
+
+a,b,c=st.columns(3)
+a.metric("账户净值",f"${equity():.2f}")
+b.metric("当前持仓",len(opened()))
+c.metric("累计扫描",st.session_state.scan_count)
+x,y=st.columns(2)
+with x:
+    label="⏸ 暂停自动模拟交易" if st.session_state.auto else "▶ 开始自动模拟交易"
+    if st.button(label,use_container_width=True):
+        st.session_state.auto=not st.session_state.auto
+        st.rerun()
+with y:
+    if st.button("🔄 立即扫描一次",use_container_width=True):
         try:
-            fresh = scan_markets(limit)
-            old = st.session_state.snapshots
-            now = datetime.now(timezone.utc).isoformat()
-            for m in fresh:
-                mid = str(m.get("id", ""))
-                p = market_price(m)
-                if mid and p is not None:
-                    prev = old.get(mid, {}).get("price")
-                    st.session_state.snapshots[mid] = {
-                        "price": p, "previous": prev if prev is not None else p,
-                        "time": now
-                    }
-            st.session_state.markets = fresh
-            st.session_state.scan_time = now
-            st.success(f"已读取 {len(fresh)} 个市场")
+            n=scan(limit,threshold,min_volume,min_liquidity)
+            st.success(f"扫描完成，本轮新增模拟持仓 {n} 笔。")
         except Exception as e:
-            st.error(f"读取失败：{e}")
+            st.session_state.error=str(e)
+if st.session_state.error: st.error(st.session_state.error)
+if st.session_state.last_scan: st.caption("最近扫描（UTC）："+st.session_state.last_scan)
 
-    st.divider()
-    st.metric("模拟初始资金", f"${st.session_state.bankroll:.2f}")
-    st.metric("可用现金", f"${st.session_state.bankroll-open_cost():.2f}")
-    st.metric("持仓成本", f"${open_cost():.2f}")
+@st.fragment(run_every=f"{SCAN_SECONDS}s" if st.session_state.auto else None)
+def auto_runner():
+    if not st.session_state.auto:
+        st.info("自动模拟交易已暂停。")
+        return
+    try:
+        n=scan(limit,threshold,min_volume,min_liquidity)
+        st.success(f"自动扫描运行中：本轮新增模拟持仓 {n} 笔；约每 {SCAN_SECONDS} 秒扫描。")
+    except Exception as e:
+        st.error(f"自动扫描失败：{e}")
+auto_runner()
 
-if st.session_state.scan_time:
-    st.caption("最近扫描时间（UTC）：" + st.session_state.scan_time)
-else:
-    st.info("先点击左侧「扫描 / 刷新市场」，读取当前公开市场数据。")
+st.subheader("市场观察")
+market_rows=[]
+for m in st.session_state.markets:
+    yp=yes_price(m)
+    if yp is not None:
+        market_rows.append({"市场":title(m),"YES 指示价":round(yp,4),"NO 指示价":round(1-yp,4),
+            "24h 成交量($)":round(number(m.get("volume24hr") or m.get("volume24h")),2),
+            "流动性($)":round(number(m.get("liquidity")),2),"结束时间":m.get("endDate") or ""})
+if market_rows: st.dataframe(market_rows,use_container_width=True,hide_index=True)
+else: st.info("暂无市场数据。请先扫描或开启自动模拟交易。")
 
-markets = st.session_state.markets
-if markets:
-    rows = []
-    for m in markets:
-        q = m.get("question") or m.get("title") or "未命名市场"
-        mid = str(m.get("id", ""))
-        p = market_price(m)
-        snap = st.session_state.snapshots.get(mid, {})
-        prev = snap.get("previous", p)
-        delta = (p-prev) if p is not None and prev is not None else 0
-        vol = num(m.get("volume24hr") or m.get("volume24h"))
-        liq = num(m.get("liquidity"))
-        rows.append({"市场":q, "ID":mid, "YES概率":p, "24h成交量":vol,
-                     "流动性":liq, "本轮价格变化":delta,
-                     "结束时间":m.get("endDate") or ""})
-    st.subheader("市场观察")
-    st.caption("本轮价格变化仅在同一浏览器会话的前后两次扫描间比较；首次扫描没有历史信号。")
-    st.dataframe(rows, use_container_width=True, hide_index=True)
+st.subheader("虚拟持仓")
+pos_rows=[]
+for i,p in enumerate(st.session_state.positions,1):
+    pnl=value(p)-p["cost"] if p["status"]=="OPEN" else p.get("pnl",0)
+    pos_rows.append({"序号":i,"状态":p["status"],"方向":p["side"],"市场":p["question"],
+        "投入($)":round(p["cost"],2),"入场价":round(p["entry"],4),"当前价":round(p["mark"],4),
+        "盈亏($)":round(pnl,2),"平仓原因":p.get("reason","")})
+if pos_rows: st.dataframe(pos_rows,use_container_width=True,hide_index=True)
+else: st.caption("目前没有虚拟持仓。")
 
-    st.subheader("模拟交易")
-    labels = {f'{(m.get("question") or m.get("title") or "Market")[:100]}  | ID {m.get("id")}': m for m in markets}
-    selected_label = st.selectbox("选择市场", list(labels.keys()))
-    chosen = labels[selected_label]
-    mid = str(chosen.get("id"))
-    prices = arr(chosen.get("outcomePrices"))
-    yes_mark = num(prices[0], 0.5) if len(prices)>0 else 0.5
-    no_mark = num(prices[1], 1-yes_mark) if len(prices)>1 else 1-yes_mark
-
-    col1, col2 = st.columns(2)
-    with col1:
-        st.metric("市场 YES 指示概率", f"{yes_mark:.1%}")
-        st.metric("市场 NO 指示概率", f"{no_mark:.1%}")
-    with col2:
-        st.write("**模拟规则说明**")
-        st.write("需要你输入独立估计概率。机器人不会把市场赔率误当成自己的预测，也不会自动宣称存在套利。")
-
-    side = st.radio("模拟方向", ["YES", "NO"], horizontal=True)
-    fair_yes = st.slider("你对 YES 的独立概率估计", 0.01, 0.99, float(min(max(yes_mark,0.01),0.99)), 0.01)
-    fair = fair_yes if side == "YES" else 1-fair_yes
-    mark = yes_mark if side == "YES" else no_mark
-    edge = fair - mark
-    amount = st.number_input("模拟投入金额（美元）", min_value=1.0, max_value=50.0, value=1.0, step=1.0)
-    max_allowed = min( st.session_state.bankroll * 0.02, st.session_state.bankroll-open_cost())
-    st.write(f"估计优势（fair probability - market price）：**{edge:+.1%}**")
-    st.write(f"单笔风险上限（初始资金的 2%）：**${max_allowed:.2f}**")
-    if edge <= 0:
-        st.warning("按你输入的概率，这笔模拟交易没有正向优势。")
-    elif amount > max_allowed:
-        st.warning("投入超过单笔风险上限。请降低金额。")
-    else:
-        st.success("满足当前模拟筛选条件。注意：概率估计由你输入，尚未经过模型校准。")
-    if st.button("记入虚拟持仓", disabled=(edge <= 0 or amount > max_allowed or amount > st.session_state.bankroll-open_cost())):
-        shares = amount / mark if mark > 0 else 0
-        st.session_state.positions.append({
-            "market_id":mid, "question":chosen.get("question") or chosen.get("title") or "",
-            "side":side, "entry":mark, "shares":shares, "cost":amount,
-            "fair":fair, "edge":edge, "last_mark":mark, "status":"OPEN",
-            "opened":datetime.now(timezone.utc).isoformat()
-        })
-        st.success("已建立虚拟持仓；没有发送真实订单。")
+st.subheader("交易记录")
+if st.session_state.logs: st.dataframe(list(reversed(st.session_state.logs)),use_container_width=True,hide_index=True)
+else: st.caption("尚无交易记录。")
 
 st.divider()
-st.subheader("虚拟账户")
-st.metric("按最近标记价估算的账户价值", f"${portfolio_value():.2f}")
-if st.session_state.positions:
-    pos_rows = []
-    for i,p in enumerate(st.session_state.positions):
-        pnl = p["shares"]*p["last_mark"]-p["cost"]
-        pos_rows.append({"序号":i+1,"状态":p["status"],"方向":p["side"],
-                         "市场":p["question"],"成本":round(p["cost"],2),
-                         "入场价":round(p["entry"],4),"当前标记价":round(p["last_mark"],4),
-                         "未实现/已实现盈亏":round(pnl,2),"入场优势":round(p["edge"],4)})
-    st.dataframe(pos_rows, use_container_width=True, hide_index=True)
-    open_ids = [i for i,p in enumerate(st.session_state.positions) if p["status"]=="OPEN"]
-    if open_ids:
-        idx = st.selectbox("选择要更新/平仓的持仓", open_ids, format_func=lambda i: f"#{i+1} {st.session_state.positions[i]['side']} · {st.session_state.positions[i]['question'][:55]}")
-        p = st.session_state.positions[idx]
-        mark_now = st.number_input("当前估值价格（0.01–0.99）", min_value=0.01, max_value=0.99, value=float(p["last_mark"]), step=0.01)
-        a,b = st.columns(2)
-        if a.button("更新标记价"):
-            p["last_mark"] = mark_now
-            st.rerun()
-        if b.button("模拟平仓"):
-            p["last_mark"] = mark_now
-            p["status"] = "CLOSED"
-            st.rerun()
-else:
-    st.caption("目前没有虚拟持仓。")
-
-st.divider()
-st.subheader("当前版本边界")
+st.subheader("规则与限制")
 st.markdown("""
-- 仅读取公开市场信息；没有钱包连接、私钥、API 交易凭证或真实下单功能。
-- 目前还没有 Grok/X 舆情分析，也没有独立概率模型；概率由使用者手动输入。
-- 价格、成交量和流动性是市场指标，不等于未来结果。
-- 页面不会在 iPhone 锁屏后持续运行；需要你手动刷新。
-- 模拟账户数据保存在当前网页会话，部署重启或会话变化后可能丢失。正式回测前需增加持久化存储。
+- 虚拟本金 $50；每笔最多 $1（初始本金的 2%）；最多同时持有 5 个市场。
+- 止盈 +20%，止损 -10%，最长持有 72 小时。
+- 这是价格动量规则，不是 AI 概率预测，也不代表策略有正收益。
+- 使用市场指示价格估值，未计手续费、滑点、价差及成交限制。
+- 自动扫描约每 60 秒运行，但仅在网页打开、会话活跃时运行；锁屏或休眠后不保证继续。
+- 数据保存在当前 Streamlit 会话内；重启或会话变化可能丢失。
+- 不连接钱包、不保存私钥、不发送真实订单。
 """)
-st.caption("仅供研究与模拟。模拟结果不代表真实成交、可实现收益或未来表现。")
+st.caption("仅供研究与模拟，不构成投资建议。")
